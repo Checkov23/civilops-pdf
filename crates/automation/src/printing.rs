@@ -147,6 +147,8 @@ fn spool_job(
             print::add_cups_orientation(&mut options, sheets);
             options
         },
+        // A driver's own settings come from its dialog for one print, which automation doesn't open.
+        driver_settings: None,
     })
 }
 

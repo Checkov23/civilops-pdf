@@ -1431,13 +1431,22 @@ fn dialog_print(ui: &mut egui::Ui, app: &mut PrintCraftApp, req: &mut Pending) -
         ui.ctx().pixels_per_point(),
         ui.ctx().input(|i| i.max_texture_side) as f32,
     );
+    let driver_dialog = app.driver_dialog.clone();
     let view = &mut app.views[i];
     view.set_print_grayscale(app.print_draft.grayscale);
     view.queue_print_previews(&rasters);
-    let (go, cancel) = crate::print_ui::body(ui, &mut app.print_draft, &t, &sizes, &labels, &mut |p| {
-        view.need_thumbnail(p, true);
-        view.page_preview(p)
-    });
+    let (go, cancel) = crate::print_ui::body(
+        ui,
+        &mut app.print_draft,
+        &t,
+        &sizes,
+        &labels,
+        &mut |p| {
+            view.need_thumbnail(p, true);
+            view.page_preview(p)
+        },
+        driver_dialog.as_ref(),
+    );
     req.print_go = go;
     req.close = go || cancel;
     false

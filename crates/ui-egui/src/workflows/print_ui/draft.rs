@@ -29,6 +29,17 @@ pub const CUSTOM_SCALE: std::ops::RangeInclusive<f64> = 1.0..=1000.0;
 /// The resolutions the Print dialog offers for Print as image, in dots per inch.
 pub const IMAGE_DPI: [f64; 3] = [150.0, 300.0, 600.0];
 
+/// The printer driver's own settings for one print. They can hold anything a driver keeps, even
+/// credentials, so debug output never shows them.
+#[derive(Clone, PartialEq)]
+pub struct PrivateDriverSettings(pub spool::DriverSettings);
+
+impl std::fmt::Debug for PrivateDriverSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PrivateDriverSettings([redacted])")
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct PrintDraft {
     pub printers: Vec<spool::Printer>,
@@ -100,6 +111,9 @@ pub struct PrintDraft {
     pub driver_options: Option<(String, Vec<spool::PrinterOption>)>,
     /// Driver options set away from the printer's defaults, for `driver_options`' printer.
     pub driver_choices: std::collections::BTreeMap<String, String>,
+    /// The driver's own settings for this print (Properties… on Windows), for the printer named in
+    /// them; never kept with the printer setups (PDFCraft e7bc62c78).
+    pub driver_settings: Option<PrivateDriverSettings>,
     pub show_driver_options: bool,
     /// Why the printer's preferences window didn't open (Windows).
     pub driver_error: Option<String>,
@@ -176,6 +190,7 @@ impl Default for PrintDraft {
             current_page: 0,
             driver_options: None,
             driver_choices: Default::default(),
+            driver_settings: None,
             show_driver_options: false,
             driver_error: None,
             label_flip: false,
@@ -544,6 +559,22 @@ impl PrintDraft {
         }
     }
 
+    /// The driver's own dialog for this print, as a whole: what it returns for the chosen printer
+    /// is kept; Cancel and errors keep the earlier choice (PDFCraft e7bc62c78).
+    pub(super) fn driver_dialog_with(&mut self, dialog: impl FnOnce(&mut spool::Job) -> Result<bool, String>) -> Result<bool, String> {
+        let Some(printer) = self.printer.as_deref() else { return Ok(false) };
+        let mut job = self.job("");
+        if dialog(&mut job)? {
+            let settings = job
+                .driver_settings
+                .filter(|s| s.printer() == printer)
+                .ok_or_else(|| tl!("The printer driver returned no settings for the chosen printer.").to_string())?;
+            self.driver_settings = Some(PrivateDriverSettings(settings));
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     /// The spooler job for this print: the dialog's copies, two-sided and colour settings, the
     /// driver options changed from the printer's defaults, and the chosen paper.
     pub fn job(&self, title: &str) -> spool::Job {
@@ -576,6 +607,74 @@ impl PrintDraft {
             // A user's custom label is not a keyword from the driver's media catalog.
             .chain(Some(print::paper_media_option((!self.paper_is_custom()).then(|| self.paper_name()).as_deref(), self.paper_size())))
             .collect(),
+            // Only for the printer they were chosen for.
+            driver_settings: self.driver_settings.as_ref().filter(|s| self.printer.as_deref() == Some(s.0.printer())).map(|s| s.0.clone()),
         }
+    }
+}
+
+#[cfg(test)]
+mod driver_settings_tests {
+    use super::*;
+
+    fn settings(printer: &str, marker: u8) -> spool::DriverSettings {
+        let mut bytes = vec![marker; 228];
+        bytes[68..70].copy_from_slice(&220u16.to_le_bytes());
+        bytes[70..72].copy_from_slice(&8u16.to_le_bytes());
+        spool::DriverSettings::new(printer, spool::rgb::DevMode::from_bytes(bytes).unwrap())
+    }
+
+    /// From PDFCraft e7bc62c78: what the driver's dialog returns goes with the job for its own
+    /// printer only, next to the dialog's copies and two-sided choice; Cancel, an error and
+    /// settings for another printer keep the earlier choice; debug output never shows them.
+    #[test]
+    fn driver_dialog_carries_private_bytes_to_the_spooler_and_preserves_cancel() {
+        let mut draft = PrintDraft { printer: Some("Office".into()), copies: 3, duplex: Some(spool::Duplex::LongEdge), ..PrintDraft::default() };
+        let accepted = settings("Office", 0x5a);
+        assert_eq!(
+            draft.driver_dialog_with(|job| {
+                job.driver_settings = Some(accepted.clone());
+                Ok(true)
+            }),
+            Ok(true)
+        );
+        assert_eq!(
+            draft.driver_dialog_with(|job| {
+                assert!(job.driver_settings.is_some(), "the dialog opens on the earlier choice");
+                job.driver_settings = None;
+                Ok(false)
+            }),
+            Ok(false)
+        );
+        let job = draft.job("fixture");
+        assert!(job.driver_settings == Some(accepted.clone()));
+        assert_eq!(job.copies, 3);
+        assert_eq!(job.duplex, Some(spool::Duplex::LongEdge));
+        assert!(!job.options.is_empty());
+        assert!(!format!("{draft:?}").contains("90, 90"), "the bytes stay out of debug output");
+        assert!(
+            draft
+                .driver_dialog_with(|job| {
+                    job.driver_settings = None;
+                    Ok(true)
+                })
+                .is_err()
+        );
+        assert!(
+            draft
+                .driver_dialog_with(|job| {
+                    job.driver_settings = Some(settings("Other", 1));
+                    Ok(true)
+                })
+                .is_err()
+        );
+        assert!(draft.driver_dialog_with(|_| Err("no dialog".into())).is_err());
+        assert!(draft.job("fixture").driver_settings == Some(accepted));
+        draft.printer = Some("Other".into());
+        assert!(draft.job("fixture").driver_settings.is_none());
+        draft.printer = None;
+        assert!(draft.job("fixture").driver_settings.is_none());
+        assert_eq!(draft.driver_dialog_with(|_| panic!("Save as PDF has no driver")), Ok(false));
+        assert!(PrintDraft::default().driver_settings.is_none());
     }
 }

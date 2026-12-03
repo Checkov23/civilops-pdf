@@ -103,8 +103,93 @@ fn combo<T: PartialEq + Copy>(ui: &mut egui::Ui, id: &str, name: &str, value: &m
         .accessible_name(name);
 }
 
-/// Draw the dialog. `thumb` gives a page's thumbnail texture when there is one. Returns
-/// (print, cancel).
+/// A wide, searchable fleet list; filtering never changes the selected destination.
+fn printer_picker(ui: &mut egui::Ui, d: &mut PrintDraft) -> egui::Response {
+    let filter_id = ui.make_persistent_id("printer-filter");
+    // Keep the search only while the combo box renders its popup contents.
+    let previous_filter = ui.data(|data| data.get_temp::<String>(filter_id));
+    let opening = previous_filter.is_none();
+    let mut filter = previous_filter.unwrap_or_default();
+    let shown = match d.printer.as_deref() {
+        Some(p) => printer_label(p),
+        None if still_looking(d) => tl!("Looking for printers…").to_string(),
+        None => tl!("Save as PDF").to_string(),
+    };
+    let screen = ui.ctx().content_rect();
+    let width = 430.0_f32.min((screen.width() - 32.0).max(0.0));
+    let height = 420.0_f32.min(screen.height() * 0.6);
+    let response = craft_ui::ComboBox::from_id_salt("printer")
+        .selected_text(&shown)
+        .width(260.0)
+        .truncate()
+        .height(height)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .show_ui(ui, |ui| {
+            ui.set_width(width);
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+            let search_label = ui.label(tl!("Search printers"));
+            let search = ui.add(widgets::line(&mut filter).desired_width(f32::INFINITY).char_limit(256)).labelled_by(search_label.id);
+            if opening {
+                search.request_focus();
+            }
+            let query = printcraft_render::text::fold_case(filter.trim());
+            if d.printers_loading {
+                ui.add_enabled(false, egui::Label::new(tl!("Looking for printers…")));
+            }
+            // Keep the search and Save as PDF visible while the devices scroll.
+            // The popup's actual clip can be shorter than the requested height.
+            let footer_height = ui.spacing().interact_size.y + 4.0 * ui.spacing().item_spacing.y;
+            let list_height = (ui.clip_rect().bottom() - ui.cursor().top() - footer_height).clamp(0.0, height);
+            let mut list = egui::ScrollArea::vertical().id_salt("printer-results").max_height(list_height);
+            if search.changed() {
+                list = list.vertical_scroll_offset(0.0);
+            }
+            list.show(ui, |ui| {
+                let mut matched = false;
+                for p in &d.printers {
+                    let name = printer_label(&p.name);
+                    if !query.is_empty() && !printcraft_render::text::fold_case(&name).contains(&query) {
+                        continue;
+                    }
+                    matched = true;
+                    let label = if p.default && p.name != crate::web_print::BROWSER_PRINTER {
+                        crate::i18n::fmt(tl!("{name} (default)"), &[("name", &name)])
+                    } else {
+                        name
+                    };
+                    let selected = d.printer.as_deref() == Some(p.name.as_str());
+                    let choice = ui.selectable_value(&mut d.printer, Some(p.name.clone()), label);
+                    if opening && selected {
+                        choice.scroll_to_me(Some(egui::Align::Center));
+                    }
+                    if choice.clicked() {
+                        d.printer_picked = true;
+                        ui.close();
+                    }
+                }
+                if !matched && !query.is_empty() && !d.printers_loading {
+                    ui.label(tl!("No printers match."));
+                }
+            });
+            ui.separator();
+            // An explicit choice also protects PDF from a late default-printer refresh.
+            if ui.selectable_value(&mut d.printer, None, tl!("Save as PDF")).clicked() {
+                d.printer_picked = true;
+                ui.close();
+            }
+        });
+    ui.data_mut(|data| {
+        if response.inner.is_some() {
+            data.insert_temp(filter_id, filter);
+        } else {
+            data.remove::<String>(filter_id);
+        }
+    });
+    response.response.on_hover_text(shown)
+}
+
+/// Draw the dialog. `thumb` gives a page's thumbnail texture when there is one; `driver_dialog`
+/// stands in for the printer driver's own dialog (tests). Returns (print, cancel).
 pub(crate) fn body(
     ui: &mut egui::Ui,
     d: &mut PrintDraft,
@@ -112,6 +197,7 @@ pub(crate) fn body(
     sizes: &[(f64, f64)],
     labels: &[String],
     thumb: &mut dyn FnMut(usize) -> Option<egui::TextureId>,
+    driver_dialog: Option<&super::DriverDialog>,
 ) -> (bool, bool) {
     ui.set_width(820.0);
     ui.label(egui::RichText::new(tl!("Print")).font(theme::semibold(18.0)));
@@ -146,43 +232,27 @@ pub(crate) fn body(
                 // The browser's print dialog sets copies, two-sided printing and colour itself.
                 let browser = d.printer.as_deref() == Some(crate::web_print::BROWSER_PRINTER);
                 ui.horizontal(|ui| {
-                    let shown = match d.printer.as_deref() {
-                        Some(p) => printer_label(p),
-                        None if still_looking(d) => tl!("Looking for printers…").to_string(),
-                        None => tl!("Save as PDF").to_string(),
-                    };
-                    craft_ui::ComboBox::from_id_salt("printer").selected_text(shown).width(260.0).show_ui(ui, |ui| {
-                        if d.printers_loading {
-                            ui.add_enabled(false, egui::Label::new(tl!("Looking for printers…")));
-                        }
-                        for p in &d.printers {
-                            let name = printer_label(&p.name);
-                            let label = if p.default && p.name != crate::web_print::BROWSER_PRINTER {
-                                crate::i18n::fmt(tl!("{name} (default)"), &[("name", &name)])
-                            } else {
-                                name
-                            };
-                            ui.selectable_value(&mut d.printer, Some(p.name.clone()), label);
-                        }
-                        // Chosen even when it was already the selection, so the list arriving
-                        // later doesn't replace it with the default printer.
-                        if ui.selectable_value(&mut d.printer, None, tl!("Save as PDF")).clicked() {
-                            d.printer_picked = true;
-                        }
-                    })
-                    .response
-                    .labelled_by(printer_caption.id);
-                    let tip = if spool::HAS_PRINTER_PREFERENCES {
-                        tl!("Opens the printer driver's preferences. They are saved for every print from this computer; the copies, two-sided, grayscale and paper chosen here still apply.")
-                    } else {
-                        tl!("The printer driver's own settings for this print: paper tray, paper type, finishing and more.")
-                    };
+                    printer_picker(ui, d).labelled_by(printer_caption.id);
+                    // Windows too: the driver's own dialog for this print, no longer the printer's
+                    // saved preferences for every print (PDFCraft e7bc62c78).
+                    let tip = tl!("The printer driver's own settings for this print: paper tray, paper type, finishing and more.");
                     let properties = ui.add_enabled(d.printer.is_some() && !browser, egui::Button::new(tl!("Properties…"))).on_hover_text(tip);
                     if properties.clicked()
                         && let Some(p) = d.printer.clone()
                     {
-                        if spool::HAS_PRINTER_PREFERENCES {
-                            d.driver_error = spool::open_printer_preferences(&p).err().map(|e| e.to_string());
+                        if spool::HAS_DRIVER_SETTINGS_DIALOG || driver_dialog.is_some() {
+                            #[cfg(windows)]
+                            let parent = winsafe::HWND::GetActiveWindow().map(|h| h.ptr() as isize);
+                            #[cfg(not(windows))]
+                            let parent = None;
+                            match d.driver_dialog_with(|job| match driver_dialog {
+                                Some(dialog) => dialog(job, parent),
+                                None => spool::driver_settings_dialog(job, parent).map_err(|e| e.to_string()),
+                            }) {
+                                Ok(true) => d.driver_error = None,
+                                Ok(false) => {}
+                                Err(e) => d.driver_error = Some(e),
+                            }
                         } else {
                             if d.driver_options.as_ref().is_none_or(|(read_for, _)| *read_for != p) && d.driver_options_loading.as_deref() != Some(p.as_str()) {
                                 // Read off the GUI thread (#1818): `poll_print` starts it next frame.
@@ -197,6 +267,7 @@ pub(crate) fn body(
                 });
                 if d.printer != before {
                     d.printer_picked = true;
+                    d.driver_settings = None;
                     d.show_driver_options = false;
                     d.driver_error = None;
                     // What this printer was last printed with (#2001).
@@ -698,7 +769,9 @@ pub(crate) fn body(
         let waiting_paper = d.papers_loading();
         let label = if d.printer.is_some() || looking { tl!("Print") } else { tl!("Save as PDF") };
         if ui
-            .add_enabled_ui(settings.is_ok() && !sheets.is_empty() && !looking && !waiting_paper, |ui| widgets::pill_button(ui, label, true))
+            .add_enabled_ui(settings.is_ok() && d.driver_error.is_none() && !sheets.is_empty() && !looking && !waiting_paper, |ui| {
+                widgets::pill_button(ui, label, true)
+            })
             .inner
             .clicked()
         {

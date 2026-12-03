@@ -141,6 +141,7 @@ impl PrintCraftApp {
             default_paper_source: None,
             printer_papers_source: None,
             spooler: None,
+            driver_dialog: None,
             two_sided_source: None,
             print_tasks: print_ui::PrintTasks::default(),
             palette_open: false,

@@ -25,8 +25,10 @@ craft-keymap = { git = "https://github.com/storytold/craft-libs", version = "0.1
 # catalogs that `crates/ui-egui/build.rs` embeds from `CRAFT_I18N_DIR` (storytold/craft-i18n, at
 # the commit in `craft-i18n.rev`). Already in the tree through craft-ui.
 craft-i18n = { git = "https://github.com/storytold/craft-libs", version = "0.1.0", rev = "787a7a0f972fd1d7a7618fdbeca3a5267a0407ff" }
-# Shared system spooler; document composition remains in printcraft-print.
-craft-print = { git = "https://github.com/storytold/craft-libs", version = "0.1.0", rev = "60ede99985ef1e5df87a2aca66ed538eb23dec99" }
+# Shared system spooler; document composition remains in printcraft-print. CivilOps PDF: at
+# craft-libs main 600fc71 (14 Nov), for the driver's own settings dialog for one print (craft-libs
+# cb9d29c91, PDFCraft e7bc62c78), before craft-print moved onto the craft framework.
+craft-print = { git = "https://github.com/storytold/craft-libs", version = "0.1.0", rev = "600fc71614b316d8c2c7bd793c62f228a5b2e5b6" }
 # Whether a path stored in a document may be opened (GoToR link targets).
 craft-docpath = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "787a7a0f972fd1d7a7618fdbeca3a5267a0407ff" }
 # internal

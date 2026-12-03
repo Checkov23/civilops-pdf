@@ -1622,6 +1622,12 @@ pub(super) const EXACT: &[(&str, &str)] = &[
     ("Text recognition is already running", "Die Texterkennung läuft bereits"),
     ("Text in images isn't found; recognise text (OCR) first.", "Text in Bildern wird nicht gefunden; zuerst Text erkennen (OCR)."),
     ("Printer:", "Drucker:"),
+    ("Search printers", "Drucker suchen"),
+    ("No printers match.", "Kein passender Drucker."),
+    (
+        "The printer driver returned no settings for the chosen printer.",
+        "Der Druckertreiber hat keine Einstellungen für den gewählten Drucker geliefert.",
+    ),
     ("Copies:", "Exemplare:"),
     ("Collate", "Sortieren"),
     ("Print in grayscale", "In Graustufen drucken"),

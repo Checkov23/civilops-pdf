@@ -5,10 +5,12 @@ use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
 use printcraft_ui_egui::{Dialog, PrintCraftApp};
 
+/// Open a bundled synthetic form with the default print settings.
 fn harness() -> Harness<'static, PrintCraftApp> {
     harness_with_settings(None)
 }
 
+/// Restore optional settings before opening the form and settling the shell frames.
 fn harness_with_settings(settings: Option<String>) -> Harness<'static, PrintCraftApp> {
     let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(move |_cc| {
         let mut app = PrintCraftApp::new();
@@ -21,6 +23,122 @@ fn harness_with_settings(settings: Option<String>) -> Harness<'static, PrintCraf
     });
     h.run_steps(4);
     h
+}
+
+/// A large synthetic fleet, independent of the host's installed printers.
+fn harness_with_printers() -> (Harness<'static, PrintCraftApp>, String) {
+    use printcraft_engine::print::spool::Printer;
+    let mut h = harness();
+    let last = "München Satellite 119 - Engineering floor 4 (network queue) - colour duplex device, Building North".to_string();
+    let mut printers: Vec<_> = (0..119)
+        .map(|i| Printer {
+            name: format!("Office {i:03} - Engineering floor 4 (network queue)"),
+            description: String::new(),
+            default: i == 0,
+            two_sided: None,
+        })
+        .collect();
+    printers.push(Printer { name: last.clone(), description: String::new(), default: false, two_sided: None });
+    h.state_mut().printer_source = Some(std::sync::Arc::new(move || printers.clone()));
+    assert!(h.state_mut().execute("print.dialog"));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while h.state().print_draft.printers_loading && std::time::Instant::now() < deadline {
+        h.run_steps(1);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(!h.state().print_draft.printers_loading);
+    h.run_steps(3);
+    (h, last)
+}
+
+/// Searching folds names without selecting a device, and reopening restores the fleet.
+#[test]
+fn printer_picker_filters_a_large_fleet_without_changing_the_selection() {
+    let (mut h, last) = harness_with_printers();
+    let initial = h.state().print_draft.printer.clone();
+    h.get_by_value(initial.as_deref().unwrap()).click();
+    h.run_steps(3);
+    let search = h.get_by_role_and_label(Role::TextInput, "Search printers");
+    assert!(search.rect().width() > 350.0, "room for long device names");
+    search.type_text("  MÜNCHEN satellite  ");
+    h.run_steps(3);
+    assert_eq!(h.state().print_draft.printer, initial, "typing is not a printer choice");
+    assert!(!h.state().print_draft.printer_picked);
+    assert!(h.query_by_label("Office 001 - Engineering floor 4 (network queue)").is_none());
+    h.get_by_label(&last).click();
+    h.run_steps(3);
+    assert_eq!(h.state().print_draft.printer.as_deref(), Some(last.as_str()));
+    assert!(h.state().print_draft.printer_picked);
+    assert!(h.query_by_role_and_label(Role::TextInput, "Search printers").is_none(), "choosing closes the popup");
+
+    // A fresh opening shows the whole fleet again, including a choice outside the old filter.
+    h.get_by_value(&last).click();
+    h.run_steps(3);
+    h.get_by_label("Office 001 - Engineering floor 4 (network queue)").scroll_to_me();
+    h.run_steps(4);
+    h.get_by_label("Office 001 - Engineering floor 4 (network queue)").click();
+    h.run_steps(2);
+    assert_eq!(h.state().print_draft.printer.as_deref(), Some("Office 001 - Engineering floor 4 (network queue)"));
+}
+
+/// PDF remains an explicit destination even when no physical device matches the search.
+#[test]
+fn printer_picker_keeps_save_as_pdf_available_when_the_filter_matches_nothing() {
+    let (mut h, _) = harness_with_printers();
+    let initial = h.state().print_draft.printer.clone();
+    h.get_by_value(initial.as_deref().unwrap()).click();
+    h.run_steps(3);
+    // Clicking in the filter must not close the popup, unlike choosing a device.
+    h.get_by_role_and_label(Role::TextInput, "Search printers").click();
+    h.run_steps(2);
+    h.get_by_role_and_label(Role::TextInput, "Search printers").type_text("no-such-printer");
+    h.run_steps(3);
+    h.get_by_label("No printers match.");
+    assert_eq!(h.state().print_draft.printer, initial);
+    h.get_by_label("Save as PDF").click();
+    h.run_steps(3);
+    assert_eq!(h.state().print_draft.printer, None);
+    assert!(h.state().print_draft.printer_picked);
+    assert!(h.query_by_role_and_label(Role::TextInput, "Search printers").is_none());
+    assert_eq!(h.state().dialog, Some(Dialog::Print), "selecting PDF must not submit the job");
+}
+
+/// Scrolling and wrapped names must leave the pinned footer physically clickable.
+#[test]
+fn printer_picker_scrolls_long_names_without_losing_the_search_or_pdf_choice() {
+    let (mut h, last) = harness_with_printers();
+    let size = egui::vec2(1024.0, 768.0);
+    h.set_size(size);
+    h.run_steps(4);
+    let initial = h.state().print_draft.printer.clone();
+    h.get_by_value(initial.as_deref().unwrap()).click();
+    h.run_steps(3);
+    let search = h.get_by_role_and_label(Role::TextInput, "Search printers").rect();
+    let pdf = h.get_by_label("Save as PDF").rect();
+    assert!(pdf.top() - search.bottom() > 200.0, "show more than a few device rows");
+    h.get_by_label(&last).scroll_to_me();
+    h.run_steps(5);
+    let row = h.get_by_label(&last).rect();
+    assert!(row.left() >= 0.0 && row.right() <= size.x, "long names wrap within the viewport: {row:?}");
+    let search = h.get_by_role_and_label(Role::TextInput, "Search printers").rect();
+    let pdf = h.get_by_label("Save as PDF").rect();
+    assert!(search.top() >= 0.0 && pdf.bottom() <= size.y, "search and PDF stay on screen");
+    h.get_by_label(&last).click();
+    h.run_steps(3);
+    assert_eq!(h.state().print_draft.printer.as_deref(), Some(last.as_str()));
+    h.get_by_value(&last).click();
+    h.run_steps(3);
+    // Reopening must scroll to the selection itself; manual scrolling would mask a regression.
+    let search = h.get_by_role_and_label(Role::TextInput, "Search printers").rect();
+    let row = h.get_by_label(&last).rect();
+    let pdf = h.get_by_label("Save as PDF").rect();
+    assert!(
+        row.top() >= search.bottom() && row.bottom() <= pdf.top(),
+        "the selected printer is visible on reopening: {row:?}, search {search:?}, PDF {pdf:?}"
+    );
+    h.get_by_label("Save as PDF").click();
+    h.run_steps(3);
+    assert_eq!(h.state().print_draft.printer, None, "the PDF row must be clickable with the full fleet shown");
 }
 
 /// The page-range field is labelled by the Pages radio button rather than floating unnamed.
@@ -482,6 +600,145 @@ fn the_picked_printer_is_kept_for_the_next_print_while_it_is_listed() {
     open(&mut h);
     assert_eq!(h.state().print_draft.printer.as_deref(), Some("Front Desk"));
     assert!(!h.state().print_draft.printer_picked);
+}
+
+/// From PDFCraft e7bc62c78: Properties… opens the printer driver's own dialog for this print. What
+/// it returns goes to the spooler with the job; a cancelled dialog keeps the earlier choice; another
+/// printer, and the next print, start without it.
+#[test]
+fn driver_properties_are_private_to_the_draft_and_reach_the_spooler() {
+    use printcraft_engine::print::spool::{self, DriverSettings, Job, Printer};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    let mut h = harness();
+    h.state_mut().printer_source = Some(Arc::new(|| {
+        vec![
+            Printer { name: "Office".into(), default: true, two_sided: None, description: String::new() },
+            Printer { name: "Other".into(), default: false, two_sided: None, description: String::new() },
+        ]
+    }));
+    h.state_mut().printer_papers_source = Some(Arc::new(|_| Vec::new()));
+    h.state_mut().default_paper_source = Some(Arc::new(|_| None));
+    let jobs: Arc<Mutex<Vec<Job>>> = Arc::default();
+    let sent = jobs.clone();
+    h.state_mut().spooler = Some(Arc::new(move |_pdf: &[u8], job: &Job| {
+        sent.lock().unwrap().push(job.clone());
+        Ok(String::new())
+    }));
+    let mut bytes = vec![0x5a; 228];
+    bytes[68..70].copy_from_slice(&220u16.to_le_bytes());
+    bytes[70..72].copy_from_slice(&8u16.to_le_bytes());
+    let chosen = DriverSettings::new("Office", spool::rgb::DevMode::from_bytes(bytes).unwrap());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let selected = chosen.clone();
+    h.state_mut().driver_dialog = Some(Arc::new(move |job: &mut Job, _parent: Option<isize>| {
+        if count.fetch_add(1, Ordering::SeqCst) == 1 {
+            // Even a cancelled dialog that empties the job keeps the earlier choice.
+            job.driver_settings = None;
+            Ok(false)
+        } else {
+            job.driver_settings = Some(selected.clone());
+            Ok(true)
+        }
+    }));
+    let properties = |h: &mut Harness<'static, PrintCraftApp>| {
+        h.get_by(|n| n.label().as_deref() == Some("Properties…") && n.role() == Role::Button).click();
+        h.run_steps(3);
+    };
+    // As a user picks a printer: open the list, click its row.
+    let pick = |h: &mut Harness<'static, PrintCraftApp>, shown: &str, row: &str| {
+        h.get_by_value(shown).click();
+        h.run_steps(3);
+        h.get_by_label(row).click();
+        settle(h);
+    };
+    assert!(h.state_mut().execute("print.dialog"));
+    settle(&mut h);
+    assert_eq!(h.state().print_draft.printer.as_deref(), Some("Office"));
+    properties(&mut h);
+    properties(&mut h);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert!(h.state().print_draft.driver_settings.is_some(), "Cancel keeps what was chosen before");
+    pick(&mut h, "Office", "Other");
+    assert_eq!(h.state().print_draft.printer.as_deref(), Some("Other"));
+    assert!(h.state().print_draft.driver_settings.is_none(), "another printer starts without them");
+    pick(&mut h, "Other", "Office (default)");
+    assert_eq!(h.state().print_draft.printer.as_deref(), Some("Office"));
+    assert!(h.state().print_draft.driver_settings.is_none(), "nor do they come back with the first");
+    properties(&mut h);
+    assert!(h.state().print_draft.driver_settings.is_some());
+    h.get_by(|n| n.label().as_deref() == Some("Print") && n.role() == Role::Button).click();
+    // The job is made ready and sent off the GUI thread (grey pages, tiles, renamed fonts): under a
+    // full test run that takes more than the two seconds a fixed count of frames gave it.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while jobs.lock().unwrap().is_empty() && std::time::Instant::now() < deadline {
+        h.run_steps(1);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let job = jobs.lock().unwrap().first().cloned().expect("the job reached the spooler");
+    assert!(job.driver_settings == Some(chosen), "the job takes the driver's settings to the spooler");
+
+    h.state_mut().dialog = None;
+    assert!(h.state_mut().execute("print.dialog"));
+    settle(&mut h);
+    assert!(h.state().print_draft.driver_settings.is_none(), "the next print starts without them");
+}
+
+/// A failed driver dialog says why, and Print waits until it is answered, the printer changes or a
+/// new print starts: nothing prints without the settings the user meant to choose there (PDFCraft
+/// e7bc62c78).
+#[test]
+fn a_failed_driver_dialog_holds_print_until_the_printer_changes() {
+    use printcraft_engine::print::spool::{Job, Printer};
+    use std::sync::{Arc, Mutex};
+    let mut h = harness();
+    h.state_mut().printer_source = Some(Arc::new(|| {
+        vec![
+            Printer { name: "Office".into(), default: true, two_sided: None, description: String::new() },
+            Printer { name: "Other".into(), default: false, two_sided: None, description: String::new() },
+        ]
+    }));
+    h.state_mut().printer_papers_source = Some(Arc::new(|_| Vec::new()));
+    h.state_mut().default_paper_source = Some(Arc::new(|_| None));
+    let jobs: Arc<Mutex<Vec<Job>>> = Arc::default();
+    let sent = jobs.clone();
+    h.state_mut().spooler = Some(Arc::new(move |_pdf: &[u8], job: &Job| {
+        sent.lock().unwrap().push(job.clone());
+        Ok(String::new())
+    }));
+    h.state_mut().driver_dialog = Some(Arc::new(|_: &mut Job, _: Option<isize>| Err("the driver refused".to_string())));
+    assert!(h.state_mut().execute("print.dialog"));
+    settle(&mut h);
+    let print_enabled = |h: &Harness<'static, PrintCraftApp>| {
+        h.query_by(|n| n.label().as_deref() == Some("Print") && n.role() == Role::Button && !n.is_disabled()).is_some()
+    };
+    let properties = |h: &mut Harness<'static, PrintCraftApp>| {
+        h.get_by(|n| n.label().as_deref() == Some("Properties…") && n.role() == Role::Button).click();
+        h.run_steps(3);
+    };
+    assert!(print_enabled(&h));
+    properties(&mut h);
+    assert_eq!(h.state().print_draft.driver_error.as_deref(), Some("the driver refused"));
+    h.get_by_label("Couldn't open the printer's preferences: the driver refused");
+    assert!(!print_enabled(&h), "Print waits");
+    assert!(!h.state_mut().print_now(), "and so does printing by other means");
+    h.get_by_value("Office").click();
+    h.run_steps(3);
+    h.get_by_label("Other").click();
+    settle(&mut h);
+    assert_eq!(h.state().print_draft.driver_error, None);
+    assert!(print_enabled(&h), "another printer can print");
+
+    // The failure belongs to this print: the next one starts without it.
+    properties(&mut h);
+    assert!(h.state().print_draft.driver_error.is_some());
+    h.state_mut().dialog = None;
+    assert!(h.state_mut().execute("print.dialog"));
+    settle(&mut h);
+    assert_eq!(h.state().print_draft.driver_error, None, "a new print starts without the old failure");
+    assert!(print_enabled(&h));
+    assert!(jobs.lock().unwrap().is_empty(), "nothing reached the spooler");
 }
 
 #[test]
@@ -1692,11 +1949,11 @@ fn a_custom_paper_prints_at_its_size_and_its_printer_keeps_it() {
     }
     h.run_steps(8);
     h.get_by(|n| n.label().as_deref() == Some("Print") && n.role() == Role::Button).click();
-    for _ in 0..400 {
+    // The job is made ready and sent off the GUI thread (grey pages, tiles, renamed fonts): under a
+    // full test run that takes more than the two seconds a fixed count of frames gave it.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while sent.lock().unwrap().is_empty() && std::time::Instant::now() < deadline {
         h.run_steps(1);
-        if !sent.lock().unwrap().is_empty() {
-            break;
-        }
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     let pdf = sent.lock().unwrap().first().cloned().expect("the job reached the spooler");

@@ -54,6 +54,9 @@ pub type PrinterPapersSource = std::sync::Arc<dyn Fn(&str) -> Vec<spool::Paper> 
 /// What takes a print job in place of the system spooler: a test's stand-in, which gets the
 /// print-ready PDF and the job and answers as the spooler would. Called off the GUI thread.
 pub type Spooler = std::sync::Arc<dyn Fn(&[u8], &spool::Job) -> Result<String, String> + Send + Sync>;
+/// What opens in place of the printer driver's own dialog for one print: a test's stand-in, which
+/// gets the job and the parent window and answers as `spool::driver_settings_dialog` does.
+pub type DriverDialog = std::sync::Arc<dyn Fn(&mut spool::Job, Option<isize>) -> Result<bool, String> + Send + Sync>;
 
 /// The system spooler's printers, as the desktop app's [`PrinterSource`]: its queues only, with
 /// no driver asked anything, so the list never waits on a printer (#2192).
@@ -255,6 +258,10 @@ impl PrintCraftApp {
             printer_picked: picked,
             units: self.units,
             printer: printer.clone(),
+            // The driver's settings, and why its dialog failed, belong to this print only
+            // (PDFCraft e7bc62c78).
+            driver_settings: None,
+            driver_error: None,
             current_page: current,
             sheet: 0,
             selected,
@@ -638,6 +645,11 @@ impl PrintCraftApp {
     /// later frame, when the user has chosen where.
     pub fn print_now(&mut self) -> bool {
         if still_looking(&self.print_draft) || self.print_draft.papers_loading() {
+            return false;
+        }
+        // The driver's dialog failed: the dialog says why, and nothing prints without the
+        // settings chosen there until it is answered or the printer changes (PDFCraft e7bc62c78).
+        if self.print_draft.driver_error.is_some() {
             return false;
         }
         // What's typed in a form field is part of what's printed (#166).
