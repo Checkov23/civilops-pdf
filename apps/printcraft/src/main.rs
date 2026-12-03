@@ -188,12 +188,25 @@ fn rejoin_split_paths(args: Vec<String>, exists: impl Fn(&str) -> bool) -> Vec<S
 }
 
 fn main() -> eframe::Result {
-    // CivilOps PDF installs and updates itself like CivilOps CAD (Velopack). This comes first: it
+    // Before anything uses aws-lc: an `OPENSSL_ia32cap` naming a CPU feature this processor lacks
+    // would stop it, so PrintCraft runs again without it (#2916, `crypto_env`). Also before the
+    // update check below: the program started again takes the session lock, which this one
+    // must not hold, or it would count as another open window.
+    if let Some(code) = printcraft_platform::crypto_env::run_without_cpu_override() {
+        std::process::exit(code);
+    }
+    // aws-lc detects the CPU's features here, where it used to before `main` (`init_crypto`).
+    printcraft_engine::sign::init_crypto();
+    // CivilOps PDF installs and updates itself like CivilOps CAD (Velopack). This comes next: it
     // serves the installer's hooks (and exits for them) and installs an update that was downloaded
     // last time, unless another CivilOps PDF window is open.
     civilops_aktualisierung::beim_start();
     // First, so the panic hook and every start-up warning are recorded (`logging`).
     let logger = logging::install();
+    if let Some(value) = printcraft_platform::crypto_env::dropped() {
+        let name = printcraft_platform::crypto_env::IA32CAP;
+        log::warn!("{name} was set to {value}; PrintCraft started again without it (aws-lc stops on a CPU feature the processor lacks)");
+    }
     // Last-resort guard (AGENTS.md §4): commands, edits, opens and saves catch panics and report
     // them; this hook logs every panic, caught or not, with a backtrace when RUST_BACKTRACE is set.
     std::panic::set_hook(Box::new(|info| {

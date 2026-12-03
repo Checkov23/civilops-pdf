@@ -585,7 +585,7 @@ pub(crate) fn run_edit(doc: &mut printcraft_cos::Document, edit: &Edit, cx: &mut
         Edit::BookmarksFromStructure => {
             let entries: Vec<_> = printcraft_a11y::headings(doc)
                 .into_iter()
-                .map(|h| printcraft_organize::OutlineEntry { level: h.level, title: h.title, page: h.page, element: h.obj, top: None })
+                .map(|h| printcraft_organize::OutlineEntry { level: h.level, title: h.title, page: h.page, element: h.obj, left: None, top: None })
                 .collect();
             printcraft_organize::add_bookmark_tree(doc, "Untitled", &entries)?;
         }
