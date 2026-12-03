@@ -1,8 +1,8 @@
 use super::blocks::{BlockStyle, TextBlock, paragraph_separator, row_break, wrap};
 use super::fallback::{
     Encoder, MAX_TYPE3_GLYPHS, Type3Fallback, Type3Run, drop_unused_fallback_fonts, is_variation_selector, needs_type3, no_japanese_font,
-    source_character_advance, source_encodes, source_fallback_runs, source_family, source_program_completes, source_show, source_space, source_width,
-    type3_encode, type3_font,
+    source_character_advance, source_encodes, source_fallback_runs, source_family, source_program_completes, source_runs, source_show, source_space,
+    source_width, type3_encode, type3_font,
 };
 use super::interp::{Carry, Origin, TextState, interpret};
 use super::lines::{
@@ -106,10 +106,24 @@ pub(crate) fn replace_line_with_limit(doc: &mut Document, page: usize, line: usi
                 replacement.push(Op::new("Tf", vec![Object::name(&target.font), printcraft_content::num(size)]));
                 substituted = Some(format!("{} Type3", fallback.family));
             } else {
+                // The words the line's font can show keep it; only the others are set in the
+                // substitute (#2378): a subset without `V` or `ü` no longer turns the whole line
+                // into Helvetica. Reordered text (right to left, Indic) keeps one run as before.
+                let mixed = font
+                    .as_ref()
+                    .filter(|_| !visual_indic && fallback_shown == text)
+                    .map(|m| source_runs(m, &text))
+                    .filter(|runs| runs.iter().any(|(own, _)| *own));
+                // What the substitute has to show: only the runs the line's font can't.
+                let for_substitute: String = match &mixed {
+                    Some(runs) => runs.iter().filter(|(own, _)| !*own).map(|(_, run)| run.as_str()).collect(),
+                    None => fallback_shown.clone(),
+                };
                 let win = printcraft_fonts::win_ansi(&fallback_shown);
                 // WinAnsi turns what it can't show into '?'; refuse rather than print the wrong thing.
-                let back: String = win.iter().map(|b| char::from_u32(u32::from(*b)).unwrap_or('?')).collect();
-                if fallback_shown.chars().zip(back.chars()).any(|(a, b)| b == '?' && a != '?') {
+                let checked = printcraft_fonts::win_ansi(&for_substitute);
+                let back: String = checked.iter().map(|b| char::from_u32(u32::from(*b)).unwrap_or('?')).collect();
+                if for_substitute.chars().zip(back.chars()).any(|(a, b)| b == '?' && a != '?') {
                     return Err(EditError::Invalid(format!("\"{text}\" has characters neither {} nor Helvetica can show", target.base_font)));
                 }
                 // The size in text space: the current Tf's size.
@@ -117,8 +131,36 @@ pub(crate) fn replace_line_with_limit(doc: &mut Document, page: usize, line: usi
                 let family = source_family(&target.base_font);
                 let base = family.base_font(target.bold, target.italic);
                 let substitute_name = format!("PCEd{}", base.replace('-', ""));
-                replacement.push(Op::new("Tf", vec![Object::name(&substitute_name), printcraft_content::num(size)]));
-                replacement.push(Op::new("Tj", vec![Object::String(PdfString::literal(win))]));
+                match mixed {
+                    Some(runs) => {
+                        let space = font.as_ref().map_or(0.33, |m| source_space(doc, &fonts_res, m));
+                        // Marked as one line, so it reads back as one (see `continues_font`).
+                        replacement.push(Op::new("BMC", vec![Object::name("PCEdLine")]));
+                        for (own, run) in runs {
+                            if own {
+                                replacement.push(Op::new("Tf", vec![Object::name(&target.font), printcraft_content::num(size)]));
+                                if let Some(m) = font.as_ref() {
+                                    replacement.extend(source_show(
+                                        m,
+                                        &run,
+                                        target.origin.state.font.as_ref().map_or(target.size, |(_, size)| *size),
+                                        space,
+                                        target.origin.state.char_spacing,
+                                        target.origin.state.word_spacing,
+                                    )?);
+                                }
+                            } else {
+                                replacement.push(Op::new("Tf", vec![Object::name(&substitute_name), printcraft_content::num(size)]));
+                                replacement.push(Op::new("Tj", vec![Object::String(PdfString::literal(printcraft_fonts::win_ansi(&run)))]));
+                            }
+                        }
+                        replacement.push(Op::new("EMC", Vec::new()));
+                    }
+                    None => {
+                        replacement.push(Op::new("Tf", vec![Object::name(&substitute_name), printcraft_content::num(size)]));
+                        replacement.push(Op::new("Tj", vec![Object::String(PdfString::literal(win))]));
+                    }
+                }
                 replacement.push(Op::new("Tf", vec![Object::name(&target.font), printcraft_content::num(size)]));
                 substituted = Some(base.to_string());
                 let mut f = Dict::new();
@@ -127,6 +169,43 @@ pub(crate) fn replace_line_with_limit(doc: &mut Document, page: usize, line: usi
                 f.set(b"BaseFont".to_vec(), Object::name(base));
                 f.set(b"Encoding".to_vec(), Object::name("WinAnsiEncoding"));
                 fonts_res.set(substitute_name.into_bytes(), Object::Dict(f));
+            }
+        }
+    }
+    // A line an earlier replacement wrote in two fonts is in a `/PCEdLine` sequence of its own,
+    // with its fonts and the moves standing in for spaces the source font lacks: those go
+    // with the line, or each edit would nest one more (review on #2955). The line then starts in
+    // its own font, set again where the sequence was.
+    if let Some((open, close)) = target.edited.and_then(|open| Some((open, matching_emc(&ops, open)?))) {
+        // Only when the sequence holds nothing but this line: a paragraph rewrite keeps the
+        // delimiters, so other rows can be inside it (review on #2955). Then the sequence stays
+        // as it is, since it is also what reads its own two-font line back as one, and only
+        // this line's operators go.
+        let others_inside = lines.iter().any(|l| l.ops.iter().any(|o| (open..=close).contains(o) && !drops.contains(o)));
+        // Either way the replacement starts in the line's own font: inside the sequence the font
+        // in effect at the line's first operator can be the substitute's, which a replacement
+        // the line's font shows by itself would otherwise inherit (review on #2955).
+        let size = font_size_before(&ops, first).unwrap_or(target.size);
+        replacement.insert(0, Op::new("Tf", vec![Object::name(&target.font), printcraft_content::num(size)]));
+        if !others_inside {
+            // What goes is what the replacement stands in for: the marked-content delimiters
+            // (nested ones too, which come in pairs), the fonts and the text-showing operators
+            // (the line's runs and the moves between them). A paragraph rewrite can also write a
+            // row's positioning and text state (`Tm`, `Td`, `Tw`, ...), a `q`/`Q` or a `BT`/`ET`
+            // inside kept delimiters; those stay, or the replacement loses its place and the
+            // content its balance (review on #2955).
+            drops.extend(
+                (open..=close)
+                    .filter(|&i| ops.get(i).is_some_and(|o| [b"BMC".as_slice(), b"BDC", b"EMC", b"Tf", b"Tj", b"TJ"].contains(&o.op.as_slice()))),
+            );
+            let own_font = |i: usize| ops.get(i).is_some_and(|o| o.is("Tf") && o.name(0) == Some(target.font.as_bytes()) && o.num(1) == Some(size));
+            // The same font set just before the sequence (by the last edit) is set again here.
+            if let Some(i) = open.checked_sub(1).filter(|&i| own_font(i)) {
+                drops.insert(i);
+            }
+            // And set back after it: the replacement ends in that font too.
+            if let Some(i) = close.checked_add(1).filter(|&i| own_font(i)) {
+                drops.insert(i);
             }
         }
     }
@@ -159,6 +238,24 @@ pub(crate) fn replace_line_with_limit(doc: &mut Document, page: usize, line: usi
         }
     })?;
     Ok(LineEdit { substituted })
+}
+
+/// The `EMC` that closes the marked-content sequence `BMC`/`BDC` operator `open` begins.
+fn matching_emc(ops: &[Op], open: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for (i, op) in ops.iter().enumerate().skip(open) {
+        match op.op.as_slice() {
+            b"BMC" | b"BDC" => depth = depth.saturating_add(1),
+            b"EMC" => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// The size of the last `Tf` before operator `at`.
@@ -353,11 +450,22 @@ fn turned_line_width(first: &TextLine, crop: [f64; 4], offset: [f64; 2], width: 
     text.split('\n').map(|line| advance.of(line)).fold(width, f64::max).min(cap)
 }
 
+/// CivilOps PDF: [`source_runs`], with a text of spaces alone as one run in the source font.
+/// `source_runs` keeps leading spaces for the word after them, so on their own (a wrapped row or
+/// a justified piece of spaces) they would be neither measured nor drawn.
+fn word_runs(metrics: &Metrics, text: &str) -> Vec<(bool, String)> {
+    let runs = source_runs(metrics, text);
+    if runs.is_empty() && !text.is_empty() { vec![(true, text.to_owned())] } else { runs }
+}
+
 /// The widths of the paragraph's text in the font it will be written in, in user space.
 struct Advance<'a> {
     partial_advances: &'a HashMap<char, Option<f64>>,
     /// The source font, when its glyphs are reused.
     source: Option<&'a Metrics>,
+    /// CivilOps PDF: the source font, when the words it shows keep it and the others are set in
+    /// the standard face (see [`LineWriter::words`]).
+    words: Option<&'a Metrics>,
     type3: Option<&'a Type3Fallback>,
     family: crate::added::Family,
     bold: bool,
@@ -372,6 +480,20 @@ struct Advance<'a> {
 
 impl Advance<'_> {
     fn of(&self, s: &str) -> f64 {
+        if let Some(m) = self.words {
+            let standard = self.family.std14(self.bold, self.italic);
+            let t: f64 = word_runs(m, s)
+                .iter()
+                .map(|(own, run)| {
+                    if *own {
+                        source_width(m, run, self.size, self.space, self.char_spacing, self.word_spacing)
+                    } else {
+                        standard.text_width(run, self.size) + run.chars().count() as f64 * self.char_spacing
+                    }
+                })
+                .sum();
+            return t * self.scale * self.k;
+        }
         // A variation selector draws nothing and adds no spacing: it takes no room.
         let extra = s.chars().filter(|ch| !is_variation_selector(*ch)).count() as f64 * self.char_spacing;
         let t = match (self.source, self.type3) {
@@ -572,6 +694,11 @@ struct LineWriter<'a> {
     alignment: Alignment,
     encode: &'a Encoder,
     source: Option<&'a Metrics>,
+    /// CivilOps PDF (Stufe 2a, Olivers Befund 23.11.2026): the source font, when it can't show
+    /// the whole paragraph but some of its words. Those keep it and only the others are set in
+    /// the standard face ([`Self::encode`]), word by word as a line replacement does (#2378),
+    /// instead of the whole paragraph going to the standard face.
+    words: Option<&'a Metrics>,
     /// The paragraph's alignment, and the rows aligned on their own ([`BlockStyle::aligns`]).
     align: Option<crate::added::Align>,
     aligns: &'a [Option<crate::added::Align>],
@@ -676,8 +803,18 @@ impl LineWriter<'_> {
         }
         // Each wrapped line in typing order; drawn left to right (right-to-left runs reversed).
         let visual = crate::bidi::to_visual(shown);
+        // CivilOps PDF: a row that mixes the source font and the standard face is one marked
+        // sequence, as a line replacement writes it (#2378), so it reads back as one line in the
+        // source font (`continues_font`, `adopt_source_font`) and the next edit keeps that font.
+        let mixed_row = self.words.is_some_and(|m| {
+            let runs = word_runs(m, &visual);
+            runs.iter().any(|(own, _)| *own) && runs.iter().any(|(own, _)| !*own)
+        });
+        if mixed_row {
+            ops.push(Op::new("BMC", vec![Object::name("PCEdLine")]));
+        }
         // Partial reuse must reach show_piece: its missing spaces and glyphs belong to the fallback.
-        if let Some(metrics) = self.source.filter(|m| self.partial_chars.is_none() && m.encode(" ").is_none()) {
+        if let Some(metrics) = self.source.filter(|m| self.words.is_none() && self.partial_chars.is_none() && m.encode(" ").is_none()) {
             let indic_line = if metrics.visual_order { crate::indic::to_visual(&visual) } else { visual };
             ops.extend(source_show(metrics, &indic_line, self.size, self.space, self.char_spacing, tw + stretch)?);
         } else {
@@ -690,6 +827,9 @@ impl LineWriter<'_> {
                 }
             }
         }
+        if mixed_row {
+            ops.push(Op::new("EMC", Vec::new()));
+        }
         let tw = tw + stretch;
         // Underlined to the line's last word, over its stretched gaps.
         let w = (visible + tw * interior as f64 * self.scale * self.k) / self.k;
@@ -697,31 +837,53 @@ impl LineWriter<'_> {
     }
 
     fn show_piece(&self, piece: &str, line: &str, tw: f64, cursor: &mut LineCursor, ops: &mut Vec<Op>) -> Result<(), EditError> {
-        let n = printcraft_content::num;
+        if let Some(metrics) = self.words {
+            for (own, run) in word_runs(metrics, piece) {
+                if own {
+                    self.show_source(metrics, &run, tw, cursor, ops)?;
+                } else {
+                    self.show_encoded(&run, line, cursor, ops)?;
+                }
+            }
+            return Ok(());
+        }
         for (source, run) in source_fallback_runs(piece, self.partial_chars) {
             if let Some(metrics) = self.source.filter(|_| self.partial_chars.is_none() || source) {
-                if cursor.shown_font != self.source_name {
-                    ops.push(Op::new("Tf", vec![Object::name(self.source_name), n(self.size)]));
-                    cursor.shown_font = self.source_name.to_owned();
-                }
                 let indic_piece = if metrics.visual_order { crate::indic::to_visual(run) } else { run.to_owned() };
-                ops.extend(source_show(metrics, &indic_piece, self.size, self.space, self.char_spacing, tw)?);
+                self.show_source(metrics, &indic_piece, tw, cursor, ops)?;
             } else {
-                for run in (self.encode)(run).ok_or_else(|| EditError::Invalid(format!("\"{line}\" can't be shown")))? {
-                    if run.name != cursor.shown_font {
-                        ops.push(Op::new("Tf", vec![Object::name(&run.name), n(self.size)]));
-                        cursor.shown_font = run.name;
-                    }
-                    if let Some(tc) = run.spacing {
-                        // A variation selector's empty glyph: shown at spacing zero, then the paragraph's
-                        // own spacing back, so it adds no advance.
-                        ops.push(Op::new("Tc", vec![n(tc)]));
-                        ops.push(Op::new("Tj", vec![Object::String(PdfString::literal(run.bytes))]));
-                        ops.push(Op::new("Tc", vec![n(self.char_spacing)]));
-                    } else {
-                        ops.push(Op::new("Tj", vec![Object::String(PdfString::literal(run.bytes))]));
-                    }
-                }
+                self.show_encoded(run, line, cursor, ops)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// `run` in the source font, set first unless it is in force.
+    fn show_source(&self, metrics: &Metrics, run: &str, tw: f64, cursor: &mut LineCursor, ops: &mut Vec<Op>) -> Result<(), EditError> {
+        if cursor.shown_font != self.source_name {
+            ops.push(Op::new("Tf", vec![Object::name(self.source_name), printcraft_content::num(self.size)]));
+            cursor.shown_font = self.source_name.to_owned();
+        }
+        ops.extend(source_show(metrics, run, self.size, self.space, self.char_spacing, tw)?);
+        Ok(())
+    }
+
+    /// `run` in the font [`Self::encode`] chooses for it (a fallback or the standard face).
+    fn show_encoded(&self, run: &str, line: &str, cursor: &mut LineCursor, ops: &mut Vec<Op>) -> Result<(), EditError> {
+        let n = printcraft_content::num;
+        for run in (self.encode)(run).ok_or_else(|| EditError::Invalid(format!("\"{line}\" can't be shown")))? {
+            if run.name != cursor.shown_font {
+                ops.push(Op::new("Tf", vec![Object::name(&run.name), n(self.size)]));
+                cursor.shown_font = run.name;
+            }
+            if let Some(tc) = run.spacing {
+                // A variation selector's empty glyph: shown at spacing zero, then the paragraph's
+                // own spacing back, so it adds no advance.
+                ops.push(Op::new("Tc", vec![n(tc)]));
+                ops.push(Op::new("Tj", vec![Object::String(PdfString::literal(run.bytes))]));
+                ops.push(Op::new("Tc", vec![n(self.char_spacing)]));
+            } else {
+                ops.push(Op::new("Tj", vec![Object::String(PdfString::literal(run.bytes))]));
             }
         }
         Ok(())
@@ -906,6 +1068,18 @@ pub(crate) fn rewrite_block_from(
     let streams = content_streams(doc, &p.dict)?;
     let pieces = joined(&streams);
     let ops = pieces.parse().ops;
+    // CivilOps PDF: the `/PCEdLine` sequence an earlier rewrite wrote a row of this paragraph in
+    // (see `LineWriter::words`) goes with the row: its delimiters, unless a line of another
+    // paragraph is inside. The fonts set inside it stay; they draw nothing.
+    for line in &members {
+        if let Some((open, close)) = line.edited.and_then(|open| Some((open, matching_emc(&ops, open)?))) {
+            let others_inside = lines.iter().enumerate().any(|(i, l)| !b.lines.contains(&i) && l.ops.iter().any(|o| (open..=close).contains(o)));
+            if !others_inside {
+                dropped.insert(open);
+                dropped.insert(close);
+            }
+        }
+    }
     let text = paragraph_text(text.unwrap_or(&b.text));
     // The characters to show, for choosing fonts: the breaks are moves, not glyphs.
     let flat = text.replace('\n', " ");
@@ -913,6 +1087,14 @@ pub(crate) fn rewrite_block_from(
     let last = members.last().copied().unwrap_or(first);
     let emit = &last.origin;
     let (font_name, ParaStyle { state: o_state, size, old_size, k }) = paragraph_style(o, style, b.phrase_size())?;
+    // CivilOps PDF: a row written in two fonts (`/PCEdLine`) can start with a word in the standard
+    // face, which is then the font in force at its first operator; the row's own font is the one
+    // it reads back in (`adopt_source_font`).
+    let font_name = if first.edited.is_some() && first.font != font_name && fonts_res.get(first.font.as_bytes()).is_some() {
+        first.font.clone()
+    } else {
+        font_name
+    };
     let source = source_font(doc, &fonts_res, &font_name, first, &flat, style);
     let reuse = source.reuse;
     // Preserve every drawable source glyph; cache missing-glyph lookups as well.
@@ -976,9 +1158,22 @@ pub(crate) fn rewrite_block_from(
         None
     };
     let source_metrics = source.metrics.as_ref().filter(|_| reuse);
+    // CivilOps PDF (Stufe 2a): when the source font can't show the whole paragraph, the words it
+    // shows keep it and only the others go to the standard face (see `LineWriter::words`).
+    let words = source.metrics.as_ref().filter(|m| {
+        !reuse
+            && type3.is_none()
+            && upright
+            && !hebrew
+            && !visual_indic
+            && style.family.is_none()
+            && style.bold.is_none()
+            && word_runs(m, &flat).iter().any(|(own, run)| *own && !run.trim().is_empty())
+    });
     let advance = Advance {
         partial_advances: &source_advances,
         source: source_metrics,
+        words,
         type3: type3.as_ref(),
         family,
         bold,
@@ -986,7 +1181,11 @@ pub(crate) fn rewrite_block_from(
         size,
         space: source.space,
         char_spacing: o_state.char_spacing,
-        word_spacing: o_state.word_spacing,
+        // CivilOps PDF: the paragraph is drawn at `0 Tw` (`block_ops`), a justified line's
+        // stretch on top, so it is measured there too. Measured with the source's word spacing, a
+        // right-aligned line ended short of its edge by that spacing per space (a centred one
+        // moved by half of it), and a justified one fell short of the paragraph's right edge.
+        word_spacing: 0.0,
         scale: o_state.scale,
         k,
     };
@@ -1020,7 +1219,8 @@ pub(crate) fn rewrite_block_from(
     // Word spacing reaches only single-byte code 32 (ISO 32000-1 §9.3.3); see `write_line`.
     let word_spacing_reaches_spaces = match source_metrics {
         Some(m) => m.encode(" ").is_some_and(|b| m.codes(&b).iter().all(|(c, len)| m.is_space(*c, *len))),
-        None => type3.is_none(),
+        // Mixed with the source font, a space may be a move rather than code 32.
+        None => type3.is_none() && words.is_none(),
     };
     let writer = LineWriter {
         source_name: &font_name,
@@ -1029,6 +1229,7 @@ pub(crate) fn rewrite_block_from(
         alignment: Alignment { width, k, anchored_right, right_edge, rtl },
         encode: &font.encode,
         source: source.metrics.as_ref().filter(|_| reuse || partial_reuse),
+        words,
         align,
         aligns: &style.aligns,
         word_spacing_reaches_spaces,

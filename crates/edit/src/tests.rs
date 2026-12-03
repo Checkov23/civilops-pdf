@@ -3502,6 +3502,188 @@ fn win_ansi_high_glyphs_use_helvetica_not_the_fallback_font() {
     assert_eq!(lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join(" "), text);
 }
 
+/// #2378: a word the line's subset can't show goes to Helvetica, and only that word. The words
+/// it can show keep the source font (here `F2`, a subset of `a` and `b` without a space glyph),
+/// one font per word, and the line reads back whole and in place: one line, in its own font, so
+/// editing it again replaces all of it (review on #2955), also when it starts with a substitute
+/// word.
+#[test]
+fn only_the_words_a_subset_cannot_show_are_substituted() {
+    let mut doc = text_page("BT /F2 10 Tf 72 600 Td (ab) Tj ET");
+    let r = text::replace_line(&mut doc, 0, 0, "ab ba cab ba").unwrap();
+    assert_eq!(r.substituted.as_deref(), Some("Helvetica"));
+    let mut doc = reopen(&doc);
+    let content = String::from_utf8_lossy(&page_content_bytes(&doc, 0)).into_owned();
+    assert!(content.contains("/F2") && content.contains("/PCEdHelvetica"), "both fonts are used: {content}");
+    let lines = text::text_lines(&doc, 0).unwrap();
+    let read: Vec<(&str, &str)> = lines.iter().map(|l| (l.text.trim(), l.font.as_str())).collect();
+    assert_eq!(read, [("ab ba cab ba", "F2")]);
+    // Each word where its font puts it, the substituted `cab` included: no gap or overlap opens
+    // where the font changes (review on #2955).
+    let starts: Vec<f64> = lines[0].ink.iter().map(|b| b[0]).collect();
+    assert_eq!(starts.len(), 4, "{:?}", lines[0].ink);
+    for (got, want) in starts.iter().zip([72.0, 85.5, 98.48, 117.9]) {
+        assert!((got - want).abs() < 0.01, "word starts {starts:?}, want {want} among them");
+    }
+    assert!(lines[0].ink.windows(2).all(|w| w[0][2] < w[1][0]), "no word box overlaps the next: {:?}", lines[0].ink);
+    for (text, first) in [("cab ab", "PCEdHelvetica"), ("ba cab", "F2")] {
+        text::replace_line(&mut doc, 0, 0, text).unwrap();
+        doc = reopen(&doc);
+        let lines = text::text_lines(&doc, 0).unwrap();
+        let read: Vec<(&str, &str)> = lines.iter().map(|l| (l.text.trim(), l.font.as_str())).collect();
+        assert_eq!(read, [(text, "F2")], "after replacing with {text:?} (starting with {first})");
+    }
+}
+
+/// Review on #2955: replacing a line written in two fonts again replaces its `/PCEdLine`
+/// sequence too. Kept, each edit nested one more, and its `EMC`s outnumbered what the reader
+/// counts once 256 deep, closing the sequence around the line (here a `/Span`). The content
+/// doesn't grow from one edit to the next.
+#[test]
+fn replacing_a_mixed_font_line_again_replaces_its_sequence() {
+    let mut doc = text_page("/Span BMC BT /F2 10 Tf 72 600 Td (ab) Tj ET EMC BT /F2 10 Tf 72 500 Td (ba) Tj ET");
+    let count = |content: &str, op: &str| content.split_whitespace().filter(|w| *w == op).count();
+    let mut sizes = Vec::new();
+    // Since #4514 a source-font run whose spaces the subset lacks is wrapped in a
+    // `/Span <</ActualText …>> BDC … EMC` of its own, so the spaces read back. `spans` is how
+    // many each edit writes: every `EMC` is a sequence's or one of those spans'.
+    for (text, spans) in [("ab ba cab ba", 2), ("cab ab", 1), ("ab cab", 0), ("ab cab", 0), ("ab ba", 1), ("ba ab", 1)] {
+        text::replace_line(&mut doc, 0, 0, text).unwrap();
+        doc = reopen(&doc);
+        let content = String::from_utf8_lossy(&page_content_bytes(&doc, 0)).into_owned();
+        let mixed = text.contains('c');
+        assert_eq!(content.matches("/PCEdLine").count(), usize::from(mixed), "after {text:?}: {content}");
+        assert_eq!(content.matches("/ActualText").count(), spans, "after {text:?}: {content}");
+        assert_eq!(
+            (count(&content, "BMC"), count(&content, "EMC")),
+            (1 + usize::from(mixed), 1 + usize::from(mixed) + spans),
+            "after {text:?}: {content}"
+        );
+        assert_eq!(count(&content, "Tf"), 2 + if mixed { 4 } else { 1 }, "after {text:?}: {content}");
+        let lines = text::text_lines(&doc, 0).unwrap();
+        let read: Vec<&str> = lines.iter().map(|l| l.text.trim()).collect();
+        assert_eq!(read, [text, "ba"], "after {text:?}");
+        assert_eq!(lines[0].baseline(), [72.0, 600.0], "after {text:?}: in place");
+        sizes.push(content.split_whitespace().count());
+    }
+    assert_eq!(sizes[2], sizes[3], "the same text again, the same content");
+    // A sequence holding marked content of its own goes whole, and what follows it keeps its
+    // font and size unless the replacement sets the same again.
+    for (after, font, size) in [("/F1 12 Tf", "F1", 12.0), ("/F2 12 Tf", "F2", 12.0), ("/F1 10 Tf", "F1", 10.0)] {
+        let mut doc = text_page(&format!(
+            "BT /F2 10 Tf 72 600 Td /PCEdLine BMC /F2 10 Tf /Span <<>> BDC (ab) Tj EMC /F1 10 Tf ( cab) Tj EMC {after} 0 -20 Td (ba) Tj ET"
+        ));
+        text::replace_line(&mut doc, 0, 0, "ab ab").unwrap();
+        let doc = reopen(&doc);
+        let content = String::from_utf8_lossy(&page_content_bytes(&doc, 0)).into_owned();
+        // The old sequence and the span inside it are gone; what is left is the new text's own
+        // `/ActualText` span for the space its subset lacks (#4514).
+        assert!(!content.contains("/PCEdLine") && !content.contains("/Span <<>>"), "{after}: {content}");
+        assert_eq!((count(&content, "BMC"), count(&content, "BDC"), count(&content, "EMC")), (0, 1, 1), "{after}: {content}");
+        let lines = text::text_lines(&doc, 0).unwrap();
+        let read: Vec<(&str, &str, f64)> = lines.iter().map(|l| (l.text.trim(), l.font.as_str(), l.size)).collect();
+        assert_eq!(read, [("ab ab", "F2", 10.0), ("ba", font, size)], "{after}: {content}");
+    }
+}
+
+/// Review on #2955: a leading space is not a word the line's font shows. " cab" (no word the
+/// subset can show) was split into an empty source-font run and a substitute run, so it was
+/// written as a two-font `/PCEdLine` with an empty `Tj` in the line's font; read back, the line
+/// was the substitute's alone, and the next edit took Helvetica for the line's own font. It is
+/// substituted as a whole instead, as a line with no word in the source font always was.
+#[test]
+fn a_leading_space_does_not_make_a_source_font_run() {
+    let mut doc = text_page("BT /F2 10 Tf 72 600 Td (ab) Tj ET");
+    text::replace_line(&mut doc, 0, 0, " cab").unwrap();
+    let doc = reopen(&doc);
+    let content = String::from_utf8_lossy(&page_content_bytes(&doc, 0)).into_owned();
+    assert!(!content.contains("/PCEdLine") && !content.contains("() Tj"), "{content}");
+    // With a word in the source font after it, the line is still written in both.
+    let mut doc = text_page("BT /F2 10 Tf 72 600 Td (ab) Tj ET");
+    text::replace_line(&mut doc, 0, 0, " ab cab").unwrap();
+    let doc = reopen(&doc);
+    let content = String::from_utf8_lossy(&page_content_bytes(&doc, 0)).into_owned();
+    assert!(content.contains("/PCEdLine") && !content.contains("() Tj"), "{content}");
+    let lines = text::text_lines(&doc, 0).unwrap();
+    assert_eq!(lines.iter().map(|l| (l.text.trim(), l.font.as_str())).collect::<Vec<_>>(), [("ab cab", "F2")]);
+    // The spaces the subset has no glyph for are moves, each one kept: the leading one before
+    // the first word, two between words as two.
+    let flat = |doc: &Document| String::from_utf8_lossy(&page_content_bytes(doc, 0)).split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(flat(&doc).contains("/F2 10 Tf /Span <</ActualText ( ab)>> BDC [-330] TJ (ab) Tj EMC"), "{}", flat(&doc));
+    let mut doc = text_page("BT /F2 10 Tf 72 600 Td (ab) Tj ET");
+    text::replace_line(&mut doc, 0, 0, "ab  ba cab").unwrap();
+    let doc = reopen(&doc);
+    assert!(flat(&doc).contains("(ab) Tj [-330] TJ [-330] TJ (ba) Tj"), "{}", flat(&doc));
+    // Before a substitute word, the leading spaces are the substitute's to show, all of them.
+    let mut doc = text_page("BT /F2 10 Tf 72 600 Td (ab) Tj ET");
+    text::replace_line(&mut doc, 0, 0, "  cab ab").unwrap();
+    let doc = reopen(&doc);
+    let content = String::from_utf8_lossy(&page_content_bytes(&doc, 0)).into_owned();
+    assert!(content.contains("(  cab) Tj"), "{content}");
+}
+
+/// Review on #2955: a paragraph rewrite keeps the `/PCEdLine` delimiters of a line an earlier
+/// replacement wrote in two fonts, so a rewritten paragraph's rows can end up inside one. A
+/// later replacement of one of those rows must not take the sequence's other rows with it.
+#[test]
+fn replacing_one_row_of_a_sequence_keeps_the_other_rows() {
+    let content = "BT /F2 10 Tf 72 600 Td /PCEdLine BMC /F2 10 Tf (ab) Tj /F1 10 Tf ( cab) Tj 0 -20 Td /F2 10 Tf (ba) Tj EMC ET";
+    let rows = text::text_lines(&text_page(content), 0).unwrap();
+    assert_eq!(rows.iter().map(|l| l.text.trim()).collect::<Vec<_>>(), ["ab cab", "ba"]);
+    for (row, text, other) in [(0, "ab ab", "ba"), (1, "ab", "ab cab")] {
+        let mut doc = text_page(content);
+        text::replace_line(&mut doc, 0, row, text).unwrap();
+        let doc = reopen(&doc);
+        let after: Vec<String> = text::text_lines(&doc, 0).unwrap().iter().map(|l| l.text.trim().to_string()).collect();
+        assert!(after.iter().any(|t| t == text) && after.iter().any(|t| t == other), "replacing row {row}: {after:?}");
+    }
+}
+
+/// Review on #2955: a row inside a shared `/PCEdLine` sequence that starts with a substitute run
+/// has the substitute's font in effect at its first operator. Replaced by text the row's own font
+/// shows, it must set that font again, or the new text is drawn in the substitute.
+#[test]
+fn a_row_replaced_inside_a_shared_sequence_starts_in_its_own_font() {
+    // A real two-font line, starting with the substitute run, then a second row put inside its
+    // sequence, as a paragraph rewrite that keeps the delimiters can leave it.
+    let mut doc = text_page("BT /F2 10 Tf 72 600 Td (ab) Tj ET");
+    text::replace_line(&mut doc, 0, 0, "  cab ab").unwrap();
+    let doc = reopen(&doc);
+    let content = String::from_utf8_lossy(&page_content_bytes(&doc, 0)).into_owned();
+    assert!(content.contains("/PCEdLine") && content.contains("(  cab) Tj"), "{content}");
+    let mut doc = doc;
+    // The last `EMC` closes `/PCEdLine`; an earlier one closes a run's `/ActualText` span (#4514).
+    let close = content.rfind("EMC").unwrap();
+    let shared = format!("{}0 -20 Td (ba) Tj {}", &content[..close], &content[close..]);
+    let stream = Object::Ref(doc.add(Object::Stream(Stream::from_raw(Dict::new(), shared.into_bytes()))));
+    set_page_contents(&mut doc, stream, None);
+    let rows = text::text_lines(&doc, 0).unwrap();
+    assert_eq!(rows.iter().map(|l| (l.text.trim(), l.font.as_str())).collect::<Vec<_>>(), [("cab ab", "F2"), ("ba", "F2")]);
+    text::replace_line(&mut doc, 0, 0, "ab").unwrap();
+    let doc = reopen(&doc);
+    let after = text::text_lines(&doc, 0).unwrap();
+    assert_eq!(after.iter().map(|l| (l.text.trim(), l.font.as_str())).collect::<Vec<_>>(), [("ab", "F2"), ("ba", "F2")]);
+}
+
+/// Review on #2955: a sequence holding one row can also hold that row's positioning and text
+/// state, as a paragraph rewrite writes it inside kept delimiters. Replacing the row drops the
+/// delimiters, fonts and text, not the `Tm` that places it.
+#[test]
+fn replacing_the_only_row_of_a_sequence_keeps_its_position() {
+    let content = "BT /F2 10 Tf /PCEdLine BMC 1 0 0 1 72 600 Tm /F2 10 Tf (ab) Tj /F1 10 Tf ( cab) Tj EMC ET";
+    let mut doc = text_page(content);
+    let before = text::text_lines(&doc, 0).unwrap();
+    assert_eq!(before.iter().map(|l| l.text.trim()).collect::<Vec<_>>(), ["ab cab"]);
+    text::replace_line(&mut doc, 0, 0, "ab").unwrap();
+    let doc = reopen(&doc);
+    let content = String::from_utf8_lossy(&page_content_bytes(&doc, 0)).into_owned();
+    assert!(!content.contains("PCEdLine") && !content.contains("cab"), "{content}");
+    let after = text::text_lines(&doc, 0).unwrap();
+    assert_eq!(after.len(), 1, "{content}");
+    let (was, now) = (before[0].rect, after[0].rect);
+    assert!((was[0] - now[0]).abs() < 0.01 && (was[1] - now[1]).abs() < 0.01, "moved from {was:?} to {now:?}: {content}");
+}
+
 #[test]
 fn missing_glyphs_substitute_helvetica_and_impossible_text_is_refused() {
     let mut doc = text_page("BT /F2 10 Tf 72 600 Td (ab) Tj ET");
@@ -8606,6 +8788,137 @@ fn a_label_that_ends_where_another_row_ends_still_grows_to_the_right() {
     let (_, edited) = block_with(&reopen(&doc), "Telefon (Zentrale)");
     assert!((edited.rect[0] - source.rect[0]).abs() < 0.1, "{:?} -> {:?}", source.rect, edited.rect);
     assert!(edited.rect[2] > source.rect[2] + 10.0);
+}
+
+/// The rows of page 0 as (text, font resource), trimmed.
+fn rows_and_fonts(doc: &Document) -> Vec<(String, String)> {
+    text::text_lines(doc, 0).unwrap().iter().map(|l| (l.text.trim().to_owned(), l.font.clone())).collect()
+}
+
+fn rows(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+    pairs.iter().map(|(t, f)| ((*t).to_owned(), (*f).to_owned())).collect()
+}
+
+/// CivilOps PDF, Stufe 2a (Olivers Befund 23.11.2026 am Wiegeschein): a paragraph whose subset
+/// lacks a typed letter went to Helvetica whole, so its font jumped as soon as one word needed a
+/// glyph the subset doesn't have. As a line replacement does since #2378, the words the subset
+/// shows keep it (here `F2`, a subset of `a` and `b` without a space glyph) and only the others
+/// are set in Helvetica, word by word. The row reads back as one line in its own font, so the
+/// next edit keeps it again, also when the row starts with a substitute word, and an edit leaves
+/// no sequence of the one before behind.
+#[test]
+fn a_paragraph_keeps_the_source_font_for_the_words_its_subset_can_show() {
+    let mut doc = text_page("BT /F2 10 Tf 72 600 Td (ab) Tj ET");
+    let draft = "ab ba cab ba";
+    let layout = text::text_edit_layout(&doc, 0, 0, draft, &text::BlockStyle::default()).unwrap();
+    let r = text::replace_block(&mut doc, 0, 0, draft).unwrap();
+    assert_eq!(r.substituted.as_deref(), Some("Helvetica"));
+    let mut doc = reopen(&doc);
+    let content = String::from_utf8_lossy(&page_content_bytes(&doc, 0)).into_owned();
+    assert!(content.contains("/F2") && content.contains("/PCEdHelvetica"), "both fonts are used: {content}");
+    assert_eq!(rows_and_fonts(&doc), rows(&[(draft, "F2")]));
+    // Each word where its font puts it, as a line replacement puts them: no gap or overlap opens
+    // where the font changes.
+    let lines = text::text_lines(&doc, 0).unwrap();
+    let starts: Vec<f64> = lines[0].ink.iter().map(|b| b[0]).collect();
+    assert_eq!(starts.len(), 4, "{:?}", lines[0].ink);
+    for (got, want) in starts.iter().zip([72.0, 85.5, 98.48, 117.9]) {
+        assert!((got - want).abs() < 0.01, "word starts {starts:?}, want {want} among them");
+    }
+    // What the editor shows while typing is what Apply writes.
+    let drafted = layout.draft_rect.unwrap();
+    assert!(drafted.iter().zip(lines[0].rect).all(|(a, b)| (a - b).abs() < 0.75), "the draft {drafted:?} is what Apply writes: {:?}", lines[0].rect);
+    for (text, mixed) in [("cab ab", true), ("ba cab", true), ("ab ab", false), ("ab cab", true)] {
+        let r = text::replace_block(&mut doc, 0, 0, text).unwrap();
+        assert_eq!(r.substituted.is_some(), mixed, "after {text:?}");
+        doc = reopen(&doc);
+        assert_eq!(rows_and_fonts(&doc), rows(&[(text, "F2")]), "after {text:?}");
+        let content = String::from_utf8_lossy(&page_content_bytes(&doc, 0)).into_owned();
+        assert_eq!(content.matches("/PCEdLine").count(), usize::from(mixed), "after {text:?}: {content}");
+    }
+}
+
+/// CivilOps PDF, Stufe 2a: in a paragraph that wraps over several rows, each row that mixes fonts
+/// reads back as one line in the source font, a row of its own words stays in it alone, and the
+/// next edit does the same. (A draft with a typed line break goes the styled way, which keeps
+/// the source font character by character.)
+#[test]
+fn each_row_of_a_wrapped_paragraph_keeps_the_source_font_for_its_own_words() {
+    // Two rows 40.8 pt wide: "ab cab ba" (42.6 pt) wraps after "cab". The paragraph then keeps the
+    // width it reads, its widest row ("ab cab", 29.1 pt), so "ca ab ab" (37.6 pt) wraps after "ab".
+    let mut doc = text_page("BT /F2 10 Tf 72 600 Td (abababab) Tj 0 -12 Td (babababa) Tj ET");
+    assert_eq!(text::text_blocks(&doc, 0).unwrap().len(), 1, "one paragraph of two rows");
+    for (draft, want) in [("ab cab ba ab", [("ab cab", "F2"), ("ba ab", "F2")]), ("ca ab ab ba", [("ca ab", "F2"), ("ab ba", "F2")])] {
+        text::replace_block(&mut doc, 0, 0, draft).unwrap();
+        doc = reopen(&doc);
+        assert_eq!(rows_and_fonts(&doc), rows(&want), "{draft:?}");
+        let content = String::from_utf8_lossy(&page_content_bytes(&doc, 0)).into_owned();
+        assert_eq!(content.matches("/PCEdLine").count(), 1, "only the row that mixes fonts: {content}");
+        // The editor lists each row on its own line; the soft wrap rejoins for the next layout.
+        let blocks = text::text_blocks(&doc, 0).unwrap();
+        assert_eq!((blocks.len(), blocks[0].reflow_text.as_str()), (1, draft));
+        assert_eq!(blocks[0].editor_text, format!("{}\n{}", want[0].0, want[1].0));
+    }
+}
+
+/// CivilOps PDF, Stufe 2a with 0.4.3: a value in a right-aligned column (as on the weighing slip)
+/// whose subset lacks a typed letter keeps its right edge, and keeps it on the next edit too,
+/// which reads the row back in the subset's font.
+#[test]
+fn a_right_aligned_value_with_a_letter_its_subset_lacks_keeps_its_font_and_right_edge() {
+    // "ab" in F2 at 7 pt is 7.14 pt wide: it ends at 570, where "10000" ends. (The edits are wider
+    // than "10000" by more than its letter size: a value that starts where the other one starts,
+    // too, says nothing about which edge the column keeps.)
+    let mut doc = text_page(concat!(
+        "BT /F1 7 Tf 1 0 0 1 300 700 Tm (Datum) Tj ET\n",
+        "BT /F2 7 Tf 1 0 0 1 562.86 700 Tm (ab) Tj ET\n",
+        "BT /F1 7 Tf 1 0 0 1 300 680 Tm (Kunde) Tj ET\n",
+        "BT /F1 7 Tf 1 0 0 1 550.54 680 Tm (10000) Tj ET\n",
+    ));
+    let (_, source) = block_with(&doc, "ab");
+    assert!((source.rect[2] - 570.0).abs() < 0.2, "{:?}", source.rect);
+    for (before, draft) in [("ab", "ab ab cab"), ("ab ab cab", "cab ba ab")] {
+        let (index, _) = block_with(&doc, before);
+        text::replace_block(&mut doc, 0, index, draft).unwrap();
+        doc = reopen(&doc);
+        let (_, edited) = block_with(&doc, draft);
+        assert_eq!(edited.rows.len(), 1, "{draft:?} must not wrap");
+        assert!((edited.rect[2] - source.rect[2]).abs() < 0.5, "{draft:?}: the right edge stays: {:?} -> {:?}", source.rect, edited.rect);
+        let fonts: Vec<(String, String)> = rows_and_fonts(&doc).into_iter().filter(|(t, _)| t == draft).collect();
+        assert_eq!(fonts, rows(&[(draft, "F2")]), "{draft:?}");
+    }
+}
+
+/// CivilOps PDF: a right-aligned value whose text object sets a word spacing keeps its right edge
+/// when the edit adds a space. The rewrite draws at `0 Tw`, so it measures there too; measured
+/// with the old spacing, the value ended short of the column by that spacing per space.
+#[test]
+fn a_right_aligned_value_set_with_word_spacing_keeps_its_right_edge() {
+    // (value, draft): a font with a space glyph (F1), a subset without one (F2), and the subset
+    // with a word it lacks.
+    for (value, draft) in [("10000", "10 000"), ("ab", "ab ab"), ("ab", "ab ab cab")] {
+        let mut doc = text_page(concat!(
+            "BT /F1 7 Tf 1 0 0 1 300 700 Tm (Datum) Tj ET\n",
+            "BT /F2 7 Tf 2 Tw 1 0 0 1 562.86 700 Tm (ab) Tj ET\n",
+            "BT /F1 7 Tf 1 0 0 1 300 680 Tm (Kunde) Tj ET\n",
+            "BT /F1 7 Tf 2 Tw 1 0 0 1 550.54 680 Tm (10000) Tj ET\n",
+        ));
+        let (index, source) = block_with(&doc, value);
+        assert!(text::keeps_right_edge(&source, &text::text_lines(&doc, 0).unwrap()), "{value:?} is in a right-aligned column");
+        text::replace_block(&mut doc, 0, index, draft).unwrap();
+        let (_, edited) = block_with(&reopen(&doc), draft);
+        assert!((edited.rect[2] - source.rect[2]).abs() < 0.2, "{draft:?}: the right edge stays: {:?} -> {:?}", source.rect, edited.rect);
+    }
+    // Justified, every line but the last reaches the right edge, also from a word spacing.
+    let mut doc =
+        text_page("BT /F1 10 Tf 2 Tw 12 TL 100 700 Td (One two three four five six seven) Tj T* (eight nine ten eleven twelve) Tj T* (end) Tj ET");
+    let right = text::text_blocks(&doc, 0).unwrap()[0].rect[2];
+    text::rewrite_block(&mut doc, 0, 0, None, &text::BlockStyle { align: Some(added::Align::Justify), ..Default::default() }).unwrap();
+    let lines = text::text_lines(&reopen(&doc), 0).unwrap();
+    assert!(lines.len() > 1, "{lines:?}");
+    for l in &lines[..lines.len() - 1] {
+        assert!((l.rect[2] - right).abs() < 1.0, "{:?} ends at {} not {right}", l.text, l.rect[2]);
+    }
 }
 
 #[test]
