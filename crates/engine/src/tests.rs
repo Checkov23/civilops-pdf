@@ -11601,6 +11601,26 @@ fn text_blocks_stay_cached_after_an_edit_and_follow_undo_and_redo() {
     assert!(Arc::ptr_eq(&redone, &blocks(&session)));
 }
 
+/// CivilOps PDF 23.11.2026: the inline editor's faces are read once per document state and page
+/// (the Format text panel asks every frame); an edit, undo and another page each read them again.
+#[test]
+fn editor_fonts_are_read_once_per_document_state() {
+    let (mut session, id) = session_with(2);
+    let fonts = |s: &Session, page: usize| s.get(id).unwrap().editor.as_ref().unwrap().text_editor_fonts(page);
+    let first = fonts(&session, 0);
+    assert!(Arc::ptr_eq(&first, &fonts(&session, 0)), "the same state reads them once");
+    let edit = Edit::EditTextBlock { page: 0, block: 0, text: "Edited".into(), style: printcraft_edit::BlockStyle::default() };
+    session.apply(id, edit).unwrap();
+    let edited = fonts(&session, 0);
+    assert!(!Arc::ptr_eq(&first, &edited), "an edit reads them again");
+    assert!(Arc::ptr_eq(&edited, &fonts(&session, 0)));
+    session.undo(id).unwrap();
+    let undone = fonts(&session, 0);
+    assert!(!Arc::ptr_eq(&edited, &undone), "undo reads them again");
+    assert!(!Arc::ptr_eq(&undone, &fonts(&session, 1)), "another page is read on its own");
+    assert_eq!(session.get(id).unwrap().text_editor_fonts(0).len(), first.len());
+}
+
 /// #4199, #3797: the spaces typed into a paragraph are all there after saving and reopening.
 #[test]
 fn edited_text_keeps_every_space_typed_through_save_and_reopen() {

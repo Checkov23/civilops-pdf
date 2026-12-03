@@ -38,7 +38,8 @@ pub fn text_editor_fonts(doc: &Document, page: usize) -> Result<Vec<TextEditorFo
     let mut result = Vec::new();
     for (name, font) in fonts.iter().take(128) {
         let Some(font) = doc.dict(font) else { continue };
-        let Some(bytes) = printcraft_fonts::pdf::embedded_sfnt_within(doc, &font, &mut decode) else { continue };
+        // CivilOps PDF: a bare CFF program too, wrapped for the editor alone (`editor_face_within`).
+        let Some(bytes) = printcraft_fonts::pdf::editor_face_within(doc, &font, &mut decode) else { continue };
         if bytes.len() > budget {
             continue;
         }

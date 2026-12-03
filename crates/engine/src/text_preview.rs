@@ -122,7 +122,8 @@ impl Document {
     /// Embedded source faces for a text editor, bounded and validated as sfnt programs.
     /// This is read-only; no source font is installed or exported.
     pub fn text_editor_fonts(&self, page: usize) -> Vec<printcraft_edit::text::TextEditorFont> {
-        self.editor.as_ref().and_then(|e| printcraft_edit::text::text_editor_fonts(&e.cos, page).ok()).unwrap_or_default()
+        // CivilOps PDF: read once per document state (`Editor::text_editor_fonts`).
+        self.editor.as_ref().map(|e| e.text_editor_fonts(page).as_ref().clone()).unwrap_or_default()
     }
 
     /// Preparing the background never changes working bytes, dirty state or undo history.

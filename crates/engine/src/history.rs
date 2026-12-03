@@ -152,6 +152,9 @@ pub(crate) struct Editor {
     pub(crate) field_appearances: printcraft_forms::FieldAppearanceCache,
     /// The text blocks last computed for one page, reused while the document is unchanged.
     pub(crate) text_blocks: TextBlocksCache,
+    /// CivilOps PDF: the inline editor's faces last read for one page, reused while the document
+    /// is unchanged (see [`EditorFontsCache`]).
+    pub(crate) editor_fonts: EditorFontsCache,
 }
 
 /// One page's text blocks ([`printcraft_edit::text_blocks`]) and the document state they were read
@@ -171,6 +174,23 @@ impl Clone for TextBlocksCache {
     }
 }
 
+/// CivilOps PDF: one page's faces for the inline editor ([`printcraft_edit::text::text_editor_fonts`])
+/// and the document state they were read from, as for [`TextBlocksCache`]. The Format text panel
+/// asks for them on every frame it draws, and since 0.4.4 a bare CFF program is wrapped for the
+/// editor on each read (23.11.2026: 1.7 ms a read on a weighing slip with two such fonts).
+#[derive(Default)]
+pub(crate) struct EditorFontsCache(std::sync::Mutex<Option<CachedEditorFonts>>);
+
+/// The document state, the page (0-based) and its editor faces.
+type CachedEditorFonts = (printcraft_cos::ReadState, usize, Arc<Vec<printcraft_edit::text::TextEditorFont>>);
+
+impl Clone for EditorFontsCache {
+    fn clone(&self) -> Self {
+        // A poisoned cache only loses the cached faces.
+        Self(std::sync::Mutex::new(self.0.lock().ok().and_then(|c| c.clone())))
+    }
+}
+
 impl Editor {
     /// The text blocks on `page` (0-based), from the cache when the document hasn't changed.
     pub(crate) fn text_blocks(&self, page: usize) -> Result<Arc<Vec<printcraft_edit::TextBlock>>, EditError> {
@@ -186,6 +206,23 @@ impl Editor {
             *cache = Some((self.cos.read_state(), page, blocks.clone()));
         }
         Ok(blocks)
+    }
+
+    /// CivilOps PDF: the inline editor's faces for `page` (0-based), from the cache when the
+    /// document hasn't changed; none when the page's fonts can't be read.
+    pub(crate) fn text_editor_fonts(&self, page: usize) -> Arc<Vec<printcraft_edit::text::TextEditorFont>> {
+        if let Ok(cache) = self.editor_fonts.0.lock()
+            && let Some((state, p, fonts)) = cache.as_ref()
+            && *p == page
+            && state.matches(&self.cos)
+        {
+            return fonts.clone();
+        }
+        let fonts = Arc::new(printcraft_edit::text::text_editor_fonts(&self.cos, page).unwrap_or_default());
+        if let Ok(mut cache) = self.editor_fonts.0.lock() {
+            *cache = Some((self.cos.read_state(), page, fonts.clone()));
+        }
+        fonts
     }
 }
 

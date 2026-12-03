@@ -111,6 +111,31 @@ pub fn embedded_sfnt(doc: &Document, font: &Dict) -> Option<Vec<u8>> {
     embedded_sfnt_within(doc, font, &mut DecodeBudget::new(usize::MAX, 0))
 }
 
+/// CivilOps PDF: the face the inline editor draws `font`'s text with: its sfnt program
+/// ([`embedded_sfnt_within`]), or for a simple font's bare CFF program (`/FontFile3` of subtype
+/// `Type1C`) that program as OpenType with the PDF's encoding and widths (`cff_editor`). Only the
+/// editor's font list reads this: Apply and the other engine paths keep [`embedded_sfnt`].
+pub fn editor_face_within(doc: &Document, font: &Dict, budget: &mut DecodeBudget) -> Option<Vec<u8>> {
+    if let Some(bytes) = embedded_sfnt_within(doc, font, budget) {
+        return Some(bytes);
+    }
+    if font.name(b"Subtype") != Some(b"Type1") {
+        return None;
+    }
+    let descriptor = dict(doc, font.get(b"FontDescriptor"))?;
+    let program = doc.resolve(descriptor.get(b"FontFile3")?);
+    let Object::Stream(stream) = program.as_ref() else { return None };
+    if stream.dict.name(b"Subtype") != Some(b"Type1C") {
+        return None;
+    }
+    let cff = budget.decode_stages_within(doc, stream, MAX_SFNT).ok()?;
+    let metrics = Metrics::from_dict_within(doc, font, budget);
+    if metrics.past_allowance || metrics.composite {
+        return None;
+    }
+    cff_editor::editor_sfnt(doc, font, &descriptor, &cff, &metrics)
+}
+
 /// The largest embedded sfnt program read for the editor.
 const MAX_SFNT: usize = 16 << 20;
 
@@ -2036,6 +2061,7 @@ mod encoding_tests {
     }
 }
 
+mod cff_editor;
 mod thai;
 use thai::composite_glyph_maps;
 pub use thai::{ExistingThaiRun, LegacyThaiFont, recovered_thai_map};
